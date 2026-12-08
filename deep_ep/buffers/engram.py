@@ -132,7 +132,7 @@ class EngramBuffer(BufferBase):
 
     def write(self, storages: List[torch.Tensor],
               sfs: Optional[List[torch.Tensor]] = None) -> None:
-        """Copy local storage and each rank's shard of the replicated SF tables."""
+        """Copy local CPU or NPU shards into the NPU table, and copy the rank's NPU SF shards."""
         self.runtime.write(storages, sfs)
 
     def fetch(self, indices: torch.Tensor, num_qps: int = 0,

@@ -36,7 +36,8 @@ public:
         EP_HOST_ASSERT(num_rdma_storage_bytes > 0 and num_rdma_storage_bytes % kNumAllocationAlignmentBytes == 0);
         context = std::make_shared<comm::Context>(
             group, rank_idx, num_ranks, sizeof(layout::EngramWorkspace), num_gpu_bytes,
-            num_rdma_storage_bytes, use_huge1g_page, 300, num_gpu_timeout_secs);
+            num_rdma_storage_bytes, use_huge1g_page, 300, num_gpu_timeout_secs,
+            nullptr, /*use_scaleup_jetties=*/false);
         main_context = context;
         auto& workspace = *static_cast<layout::EngramWorkspace*>(context->workspace);
         context->set_barrier_signals(&workspace.barrier_signals);
@@ -104,11 +105,14 @@ public:
             EP_HOST_ASSERT(storage.dim() == 2 and storage.size(0) == num_engram_entries_per_layer[layer_idx] and
                            storage.size(1) == engram_hidden and storage.element_size() == engram_elem_size);
             EP_HOST_ASSERT(storage.scalar_type() == (num_engram_sf_packs > 0 ? torch::kFloat8_e4m3fn : torch::kBFloat16));
-            EP_HOST_ASSERT(storage.device().type() == TORCH_DEVICE_NPU and storage.is_contiguous());
+            EP_HOST_ASSERT((storage.device().type() == TORCH_DEVICE_NPU or storage.device().is_cpu()) and
+                           storage.is_contiguous());
 
+            // Copy CPU checkpoint shards directly into the final NPU table.
+            const auto copy_kind = storage.device().is_cpu() ? ACL_MEMCPY_HOST_TO_DEVICE : ACL_MEMCPY_DEVICE_TO_DEVICE;
             ACL_CHECK(aclrtMemcpy(
                 storage_ptr, storage.nbytes(),
-                storage.data_ptr(), storage.nbytes(), ACL_MEMCPY_DEVICE_TO_DEVICE
+                storage.data_ptr(), storage.nbytes(), copy_kind
             ));
             storage_ptr = math::advance_ptr<void>(storage_ptr, storage.nbytes());
         }

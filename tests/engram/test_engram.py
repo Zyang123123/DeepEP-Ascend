@@ -61,7 +61,8 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         else:
             local_storage = local_bf16
         local_storages.append(local_storage)
-    buffer.write(local_storages, sfs=sfs)
+    checkpoint_storages = [storage.cpu() for storage in local_storages] if args.cpu_staging else local_storages
+    buffer.write(checkpoint_storages, sfs=sfs)
 
     domain_start = rank_idx - buffer.scaleup_rank_idx
 
@@ -148,6 +149,7 @@ if __name__ == '__main__':
                         help='Number of entries concatenated per token')
     parser.add_argument('--skip-check', action='store_true', help='Skip correctness check')
     parser.add_argument('--use-fp8', action='store_true', help='Store entries in FP8 with scaling factors')
+    parser.add_argument('--cpu-staging', action='store_true', help='Pass CPU checkpoint shards to EngramBuffer.write')
     args = parser.parse_args()
 
     torch.multiprocessing.spawn(test_loop, args=(args.num_processes, args), nprocs=args.num_processes)

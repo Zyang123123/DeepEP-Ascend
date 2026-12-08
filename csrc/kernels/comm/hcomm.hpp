@@ -109,7 +109,7 @@ struct HCommContext {
         EP_HOST_ASSERT(num_ranks % num_scaleup_ranks == 0);
         num_scaleout_ranks = num_ranks / num_scaleup_ranks;
         EP_HOST_ASSERT(num_scaleout_ranks <= kNumMaxScaleoutRanks);
-        EP_HOST_ASSERT(num_scaleup_ranks == 1 or num_scaleup_jetties > 0);
+        EP_HOST_ASSERT(num_scaleup_jetties >= 0);
         EP_HOST_ASSERT(num_scaleout_ranks == 1 or num_scaleout_jetties > 0);
 
         this->num_scaleup_jetties = num_scaleup_ranks > 1 ? num_scaleup_jetties : 0;
@@ -136,7 +136,8 @@ struct HCommContext {
             const auto peer_entries = comm::all_gather_fixed(group, local, num_cpu_timeout_secs);
             if (num_scaleup_ranks > 1) {
                 acquire_scaleup_mem_channels(peer_entries, num_cpu_timeout_secs);
-                acquire_scaleup_jetties(peer_entries, num_cpu_timeout_secs, host_device_context);
+                if (this->num_scaleup_jetties > 0)
+                    acquire_scaleup_jetties(peer_entries, num_cpu_timeout_secs, host_device_context);
             }
             if (num_scaleout_ranks > 1)
                 acquire_scaleout_jetties(peer_entries, num_cpu_timeout_secs, host_device_context);
@@ -276,7 +277,8 @@ private:
         HCOMM_CHECK(HcommEndpointCreate(&mem_desc, &scaleup_mem_endpoint));
         HCOMM_CHECK(HcommMemReg(scaleup_mem_endpoint, buffer_uid.c_str(), &mem, &scaleup_mem_handle));
         local.scaleup_mem = {mem_desc, get_listen_port(scaleup_mem_endpoint)};
-        local.scaleup = {*desc, get_listen_port(scaleup_jetty_endpoints.front())};
+        if (num_scaleup_jetties > 0)
+            local.scaleup = {*desc, get_listen_port(scaleup_jetty_endpoints.front())};
     }
 
     HcommChannelDesc make_peer_desc(const EndpointEntry& remote) const {
