@@ -129,11 +129,13 @@ __aicore__ __forceinline__ void barrier(
     if constexpr (kFlushStores and kNumRanks > 1 and kNumJetties > 0) {
         if (jetty_ptrs != nullptr) {
             // Distribute scalar jetty drains across all AIVs, then synchronize them.
-            for (int jetty_idx = vec_core_idx; jetty_idx < kNumJetties; jetty_idx += kNumVecCores) {
+            const auto stride = AscendC::ReadGmByPassDCache(static_cast<__gm__ uint64_t*>(jetty_ptrs) - 1);
+            const int count = kNumJetties * (stride ? stride : 1);
+            for (int jetty_idx = vec_core_idx; jetty_idx < count; jetty_idx += kNumVecCores) {
                 handle::HcommJetty jetty(
                     reinterpret_cast<__ubuf__ handle::HcommJettyInfo*>(0),
                     nullptr,
-                    jetty_ptrs, jetty_idx);
+                    jetty_ptrs, stride ? stride + jetty_idx : jetty_idx);
                 jetty.template drain<kNumTimeoutCycles>();
             }
             AscendC::SyncAll<true>();

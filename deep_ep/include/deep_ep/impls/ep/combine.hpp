@@ -37,14 +37,15 @@ struct CombineUBLayout {
     static constexpr int kNumWQEWords = kNumWQEBytes / sizeof(uint64_t);
     static constexpr int kNumWQEBBsPerTask = kNumTokensPerTask * kNumWQEBBsPerToken;
 
-    handle::HcommJettyInfo jetty_info;
+    handle::HcommJettyInfo jetty_info[kNumRanks];
+    int multi_endpoint;
     alignas(kNumUbAlignmentBytes) handle::HcommPeerInfo peer_infos[kNumRanks];
     alignas(kNumUbAlignmentBytes) int remaining_tokens[kNumRanks];
     alignas(kNumUbAlignmentBytes) int rank_next_recv_slot_idx[kNumRanks];
     alignas(kNumUbAlignmentBytes) int metadata[kNumStages][kNumTokensPerTask][kNumUbMetadataElems];
 
     static constexpr int kNumFixedBytes =
-        math::align(static_cast<int>(sizeof(handle::HcommJettyInfo)), kNumUbAlignmentBytes) +
+        math::align(static_cast<int>(sizeof(handle::HcommJettyInfo)) * kNumRanks + static_cast<int>(sizeof(int)), kNumUbAlignmentBytes) +
         math::align(kNumRanks * static_cast<int>(sizeof(handle::HcommPeerInfo)), kNumUbAlignmentBytes) +
         2 * math::align(kNumRanks * static_cast<int>(sizeof(int)), kNumUbAlignmentBytes) +
         math::align(kNumStages * kNumTokensPerTask * kNumUbMetadataElems * static_cast<int>(sizeof(int)), kNumUbAlignmentBytes);
@@ -111,7 +112,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kNumTokensPerTask * warpSize) void load
 
     if (issue_wqe and valid_token and lane_idx < ub_layout_t::kNumWQEWords) {
         const auto token_sqebb_idx = task_sqebb_idx + token_idx * ub_layout_t::kNumWQEBBsPerToken;
-        const auto gm_wqe = reinterpret_cast<__gm__ uint64_t*>(ub->jetty_info.sq_base_addr +
+        const auto gm_wqe = reinterpret_cast<__gm__ uint64_t*>(ub->jetty_info[ub->multi_endpoint ? task.rank_idx : 0].sq_base_addr +
             (token_sqebb_idx & (handle::kSQDepth - 1)) * handle::kNumWQEBBBytes);
         uint64_t wqe_word = 0;
         if (lane_idx < 10) {
@@ -152,11 +153,11 @@ __simt_vf__ __aicore__ __launch_bounds__(kNumTokensPerTask * warpSize) void load
 
 template <int kNumRanks>
 __simt_vf__ __aicore__ __launch_bounds__(math::align(kNumRanks, warpSize))
-void load_combine_peers(__ubuf__ handle::HcommPeerInfo* peers, __gm__ void* jetty_ptrs, const int rank_idx) {
+void load_combine_peers(__ubuf__ handle::HcommPeerInfo* peers, __gm__ void* jetty_ptrs, const int rank_idx, const int aiv) {
     const auto peer_idx = static_cast<int>(threadIdx.x);
     if (peer_idx < kNumRanks and peer_idx != rank_idx)
         handle::HcommPeerInfo::load_peer_info(peers + peer_idx, static_cast<__gm__ const uint64_t*>(jetty_ptrs),
-                              peer_idx < rank_idx ? peer_idx : peer_idx - 1);
+                              peer_idx < rank_idx ? peer_idx : peer_idx - 1, aiv);
 }
 
 template <int kNumRanks, int kNumTopk, int kHidden, int kNumMaxTokensPerRank, int kNumVecCores,
@@ -203,10 +204,19 @@ __global__ __vector__ void combine_impl(__gm__ bfloat16_t* x, __gm__ float* topk
 
     comm::scalar::barrier<kNumRanks, kNumTimeoutCycles, false>(signals.common_signals, vec_core_idx);
 
-    handle::HcommJetty jetty(&ub->jetty_info, nullptr, jetty_ptrs, vec_core_idx);
+    ub->multi_endpoint = kNumRanks > 1 && AscendC::ReadGmByPassDCache(static_cast<__gm__ uint64_t*>(jetty_ptrs) - 1) != 0;
+    uint32_t queue_heads[kNumRanks] = {};
+    uint32_t queue_starts[kNumRanks] = {};
+    for (int q = 0; q < kNumRanks; ++q) {
+        if (kNumRanks > 1 && (ub->multi_endpoint ? q != rank_idx : q == 0)) {
+            handle::HcommJetty jetty(&ub->jetty_info[q], nullptr, jetty_ptrs,
+                handle::queue_index(jetty_ptrs, vec_core_idx, q < rank_idx ? q : q - 1));
+            queue_starts[q] = queue_heads[q] = static_cast<uint32_t>(ub->jetty_info[q].packed_head);
+        }
+    }
     if constexpr (kNumRanks > 1) {
         AscendC::Simt::VF_CALL<load_combine_peers<kNumRanks>>(
-            AscendC::Simt::Dim3(math::align(kNumRanks, warpSize), 1, 1), ub->peer_infos, jetty_ptrs, rank_idx);
+            AscendC::Simt::Dim3(math::align(kNumRanks, warpSize), 1, 1), ub->peer_infos, jetty_ptrs, rank_idx, vec_core_idx);
         asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
         asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
     }
@@ -252,16 +262,12 @@ __global__ __vector__ void combine_impl(__gm__ bfloat16_t* x, __gm__ float* topk
         return CombineTask{task_rank_idx, num_task_tokens, rank_slot_idx};
     };
 
-    const auto sq_base_addr = kNumRanks > 1 ? reinterpret_cast<__gm__ uint8_t*>(ub->jetty_info.sq_base_addr) : nullptr;
-    const auto sq_head = kNumRanks > 1 ? static_cast<uint32_t>(ub->jetty_info.packed_head) : 0;
-    if constexpr (kNumRanks > 1) {
-        EP_DEVICE_ASSERT(sq_head % kSQEBBAlignment == 0);
+    if constexpr (kNumRanks > 1)
         EP_DEVICE_ASSERT(num_remote_tasks == 0 or
-                         static_cast<int64_t>(num_remote_tasks) * kNumWQEBBsPerTask + kSQEBBAlignment <= handle::kSQDepth);
-    }
+            static_cast<int64_t>(num_remote_tasks) * kNumWQEBBsPerTask + kSQEBBAlignment <= handle::kSQDepth);
     HiddenReducer reducer(&ub->hidden);
     CombineTask fetched_tasks[kNumStages];
-    uint32_t next_remote_sqebb_idx = sq_head;
+
     uint32_t fetched_sq_ends[kNumStages];
     const auto issue_load_meta_wqe = [&](const uint8_t stage_idx, const int task_idx) __aicore__ {
         if (task_idx >= num_total_tasks)
@@ -269,7 +275,8 @@ __global__ __vector__ void combine_impl(__gm__ bfloat16_t* x, __gm__ float* topk
         const auto task = get_task();
         const auto issue_wqe = task.rank_idx != rank_idx;
         fetched_tasks[stage_idx] = task;
-        const auto task_sqebb_idx = next_remote_sqebb_idx;
+        const int q = ub->multi_endpoint ? task.rank_idx : 0;
+        const auto task_sqebb_idx = queue_heads[q];
         AscendC::Simt::VF_CALL<load_meta_issue_wqe<kNumRanks, kNumTopk, kNumMaxTokensPerRank,
                                                  kNumVecCores, kNumTokensPerTask, UBLayout, kHasTopkWeights>>(
             AscendC::Simt::Dim3(kNumTokensPerTask * warpSize, 1, 1),
@@ -278,8 +285,8 @@ __global__ __vector__ void combine_impl(__gm__ bfloat16_t* x, __gm__ float* topk
         );
         asc_sync_notify(PIPE_V, PIPE_S, static_cast<event_t>(stage_idx));
         if (issue_wqe)
-            next_remote_sqebb_idx += task.num_tokens * kNumWQEBBsPerToken;
-        fetched_sq_ends[stage_idx] = next_remote_sqebb_idx;
+            queue_heads[q] += task.num_tokens * kNumWQEBBsPerToken;
+        fetched_sq_ends[stage_idx] = queue_heads[q];
     };
 
     #pragma unroll 1
@@ -326,13 +333,6 @@ __global__ __vector__ void combine_impl(__gm__ bfloat16_t* x, __gm__ float* topk
 
         issue_load_meta_wqe(stage_idx, task_iter_idx + kNumStages);
 
-        if (not is_local and (++ num_issued_remote_tasks % kNumTasksPerDoorbell == 0)) {
-            asc_sync_notify(PIPE_MTE3, PIPE_S, static_cast<event_t>(stage_idx));
-            asc_sync_wait(PIPE_MTE3, PIPE_S, static_cast<event_t>(stage_idx));
-            jetty.set_sq_head(current_sq_end);
-            jetty.ring_doorbell();
-        }
-
         stage_idx = stage_idx + 1 == kNumStages ? 0 : stage_idx + 1;
     }
 
@@ -340,8 +340,11 @@ __global__ __vector__ void combine_impl(__gm__ bfloat16_t* x, __gm__ float* topk
     asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
 
     // Append a strong-order NOP requesting CQE; the barrier only polls completion.
-    if (num_remote_tasks > 0) {
-        const auto final_sqebb_idx = sq_head + num_remote_tokens * kNumWQEBBsPerToken;
+    for (int q = 0; q < kNumRanks; ++q) {
+        if (queue_heads[q] == queue_starts[q]) continue;
+        handle::HcommJetty jetty(&ub->jetty_info[q], nullptr, nullptr, 0);
+        const auto sq_base_addr = reinterpret_cast<__gm__ uint8_t*>(ub->jetty_info[q].sq_base_addr);
+        const auto final_sqebb_idx = queue_heads[q];
         const auto new_head = math::align(final_sqebb_idx + 1, static_cast<uint32_t>(kSQEBBAlignment));
         const auto num_final_wqebbs = new_head - final_sqebb_idx;
         for (int wqebb_idx = 0; wqebb_idx < num_final_wqebbs; ++ wqebb_idx) {
@@ -354,7 +357,7 @@ __global__ __vector__ void combine_impl(__gm__ bfloat16_t* x, __gm__ float* topk
                 static_cast<uint64_t>(handle::kNopSQEHeaderTemplate | flags | owner |
                                       (nop_sqebb_idx & (handle::kSQDepth - 1))));
         }
-        jetty.advance_sq(new_head - static_cast<uint32_t>(ub->jetty_info.packed_head));
+        jetty.advance_sq(new_head - static_cast<uint32_t>(ub->jetty_info[q].packed_head));
         jetty.ring_doorbell();
     }
 

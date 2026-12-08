@@ -33,6 +33,7 @@ struct HCCLContext {
     void* buffer = nullptr;
     int64_t num_bytes = 0;
 
+    int num_aiv_queues = 0;
     int num_ranks = 0;
     int rank_idx = 0;
     std::vector<int64_t> peer_ptrs;
@@ -55,7 +56,8 @@ struct HCCLContext {
         EP_HOST_ASSERT(num_ranks > 0 and rank_idx >= 0 and rank_idx < num_ranks);
 
         // TODO: relationships between layer and Jetties
-        EP_HOST_ASSERT(num_jetties > 0);
+        EP_HOST_ASSERT(num_jetties >= 0);
+        num_aiv_queues = num_jetties;
 
         // All ranks must create buffers in the same order within each group.
         static std::unordered_map<std::string, int> context_idx_per_group;
@@ -83,24 +85,41 @@ struct HCCLContext {
 
         if (num_ranks > 1) {
             EP_HOST_ASSERT(num_ranks % 2 == 0);
-            // Use net layer 1 for UBMEM channels and Jetties
+            // Select a layer that exposes both protocols to every peer. Single-node
+            // rank graphs may have only layer 0. Copy HCCL-owned data before queries.
             uint32_t* layers = nullptr;
             uint32_t num_layers = 0;
             HCCL_CHECK(HcclRankGraphGetLayers(comm, &layers, &num_layers));
-            EP_HOST_ASSERT(num_layers > 1);
-            // HCCL owns `layers` and subsequent calls may invalidate it, so copy the layer value immediately.
-            const auto layer = layers[1];
+            EP_HOST_ASSERT(num_layers > 0);
+            std::vector<uint32_t> candidates(layers, layers + num_layers);
+            if (candidates.size() > 1)
+                std::swap(candidates[0], candidates[1]);
+            std::optional<uint32_t> selected_layer;
+            for (const auto candidate : candidates) {
+                bool supported = true;
+                for (int peer = 0; peer < num_ranks and supported; ++ peer) {
+                    if (peer == rank_idx) continue;
+                    supported = make_peer_desc(candidate, peer,
+                        [](auto proto) { return proto == COMM_PROTOCOL_UB_MEM; }).has_value() and
+                        (num_jetties == 0 or make_peer_desc(candidate, peer,
+                        [](auto proto) { return proto == COMM_PROTOCOL_UBC_CTP; }).has_value());
+                }
+                if (supported) { selected_layer = candidate; break; }
+            }
+            EP_HOST_ASSERT(selected_layer.has_value() and "no layer provides UB_MEM and UBC_CTP to every peer");
+            const auto layer = *selected_layer;
 
             // Acquire UBMEM channels and Jetties
             acquire_ubmem_channels(layer);
-            acquire_jetties(layer, num_jetties, buffer_uid, num_cpu_timeout_secs);
+            if (num_jetties > 0)
+                acquire_jetties(layer, num_jetties, buffer_uid, num_cpu_timeout_secs);
         }
     }
 
     ~HCCLContext() noexcept(false) {
         // TODO: do we have to destroy the connections as well?
         if (jetty_device_ptrs != nullptr) {
-            ACL_CHECK(aclrtFree(jetty_device_ptrs));
+            ACL_CHECK(aclrtFree(static_cast<uint64_t*>(jetty_device_ptrs) - 1));
             jetty_device_ptrs = nullptr;
         }
         if (not channel_handles.empty())
@@ -206,16 +225,19 @@ private:
         // Register the buffer on the HCOMM endpoint for UB_CTP; HCCL registration for UB_MEM.
         const auto& jetty_endpoint_desc = peer_descs.front().localEndpoint;
 
-        // Each AIV uses one Jetty for all peers, so require same local endpoint.
+        bool shared_endpoint = true;
         for (const auto& peer_desc: peer_descs) {
             const auto& endpoint = peer_desc.localEndpoint;
             EP_HOST_ASSERT(endpoint.protocol == COMM_PROTOCOL_UBC_CTP and peer_desc.remoteEndpoint.protocol == COMM_PROTOCOL_UBC_CTP);
-            EP_HOST_ASSERT(endpoint.protocol == jetty_endpoint_desc.protocol and
-                           endpoint.commAddr.type == jetty_endpoint_desc.commAddr.type and
-                           std::memcmp(endpoint.commAddr.raws, jetty_endpoint_desc.commAddr.raws, sizeof(endpoint.commAddr.raws)) == 0 and
-                           endpoint.loc.locType == jetty_endpoint_desc.loc.locType and
-                           std::memcmp(endpoint.loc.raws, jetty_endpoint_desc.loc.raws, sizeof(endpoint.loc.raws)) == 0 and
-                           "multiple local UBC_CTP endpoints are not supported");
+            shared_endpoint &= endpoint.protocol == jetty_endpoint_desc.protocol and
+                endpoint.commAddr.type == jetty_endpoint_desc.commAddr.type and
+                std::memcmp(endpoint.commAddr.raws, jetty_endpoint_desc.commAddr.raws, sizeof(endpoint.commAddr.raws)) == 0 and
+                endpoint.loc.locType == jetty_endpoint_desc.loc.locType and
+                std::memcmp(endpoint.loc.raws, jetty_endpoint_desc.loc.raws, sizeof(endpoint.loc.raws)) == 0;
+        }
+        if (not shared_endpoint) {
+            acquire_multi_endpoint_jetties(peer_descs, num_jetties, buffer_uid, num_cpu_timeout_secs);
+            return;
         }
         CommMem mem{};
         mem.type = COMM_MEM_TYPE_DEVICE;
@@ -273,11 +295,88 @@ private:
 
         // Device code indexes this table by both AIV and non-self peer.
         // Keep all peer entries visible even when peers outnumber AIV-owned queues.
-        const auto num_table_bytes = sizeof(ChannelHandle) * channel_handles.size();
-        ACL_CHECK(aclrtMalloc(&jetty_device_ptrs, num_table_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
-        ACL_CHECK(aclrtMemcpy(jetty_device_ptrs, num_table_bytes,
-                              channel_handles.data(), num_table_bytes,
-                              ACL_MEMCPY_HOST_TO_DEVICE));
+        upload_channel_table(channel_handles, 0);
+    }
+
+    void upload_channel_table(const std::vector<ChannelHandle>& handles, uint64_t peer_stride) {
+        std::vector<uint64_t> table(1 + handles.size());
+        table[0] = peer_stride;
+        std::copy(handles.begin(), handles.end(), table.begin() + 1);
+        void* allocation = nullptr;
+        const auto bytes = table.size() * sizeof(uint64_t);
+        ACL_CHECK(aclrtMalloc(&allocation, bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        ACL_CHECK(aclrtMemcpy(allocation, bytes, table.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+        jetty_device_ptrs = static_cast<uint64_t*>(allocation) + 1;
+    }
+
+    // Dedicated SQ/CQ per (AIV, peer): transport IDs must never cross local EIDs.
+    void acquire_multi_endpoint_jetties(const std::vector<HcclChannelDesc>& peers,
+                                      int num_jetties, const std::string& uid, int timeout) {
+        // Initialize the communicator's negotiation stream before allocating AIV queues.
+        // A newly created subgroup may not have executed a collective yet.
+        gather_listen_ports(1, timeout);
+        const int stride = num_ranks - 1;
+        const int count = num_jetties * stride;
+        jetty_endpoints.resize(count);
+        jetty_mem_handles.resize(count);
+        channel_handles.resize(count);
+        channel_names.resize(count);
+        CommMem mem{};
+        mem.type = COMM_MEM_TYPE_DEVICE;
+        mem.addr = buffer;
+        mem.size = num_bytes;
+        for (int i = 0; i < count; ++i) {
+            HCOMM_CHECK(HcommEndpointCreate(&peers[i % stride].localEndpoint, &jetty_endpoints[i]));
+            HCOMM_CHECK(HcommMemReg(jetty_endpoints[i], uid.c_str(), &mem, &jetty_mem_handles[i]));
+        }
+        // Exchange each endpoint's port. Rows are indexed by rank, columns by remote rank and AIV.
+        std::vector<uint16_t> local(num_ranks * num_jetties, 0);
+        for (int i = 0; i < count; ++i) {
+            uint32_t port = 0;
+            HCOMM_CHECK(HcommEndpointGetListenPort(jetty_endpoints[i], &port));
+            EP_HOST_ASSERT(port > 0 and port <= 65535);
+            local[(i / stride) * num_ranks + peers[i % stride].remoteRank] = port;
+        }
+        const size_t row_bytes = local.size() * sizeof(uint16_t);
+        std::vector<uint16_t> ports(local.size() * num_ranks);
+        void* dev = nullptr;
+        ACL_CHECK(aclrtMalloc(&dev, row_bytes * (num_ranks + 1), ACL_MEM_MALLOC_NORMAL_ONLY));
+        auto src = static_cast<char*>(dev) + row_bytes * num_ranks;
+        ACL_CHECK(aclrtMemcpy(src, row_bytes, local.data(), row_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+        auto stream = c10_npu::getCurrentNPUStream();
+        HCCL_CHECK(HcclAllGather(src, dev, local.size(), HCCL_DATA_TYPE_UINT16, comm, stream));
+        ACL_CHECK(aclrtSynchronizeStreamWithTimeout(stream, timeout * 1000));
+        ACL_CHECK(aclrtMemcpy(ports.data(), row_bytes * num_ranks, dev, row_bytes * num_ranks, ACL_MEMCPY_DEVICE_TO_HOST));
+        ACL_CHECK(aclrtFree(dev));
+        HcommChannelConfig config = nullptr;
+        HCOMM_CHECK(HcommChannelConfigCreate(&config));
+        HCOMM_CHECK(HcommChannelConfigSetInt(config, HCOMM_CHANNEL_CONFIG_TYPE_IS_SHARED_QUEUE, 1));
+        for (int i = 0; i < count; ++i) {
+            const int peer = peers[i % stride].remoteRank;
+            const int aiv = i / stride;
+            channel_names[i] = uid + "/multi/" + std::to_string(std::min(rank_idx, peer)) + "-" +
+                std::to_string(std::max(rank_idx, peer)) + "/" + std::to_string(aiv);
+            EP_HOST_ASSERT(channel_names[i].size() <= HCOMM_CHANNEL_NAME_MAX_LEN);
+            HcommChannelDesc desc;
+            HCOMM_CHECK(HcommChannelDescInit(&desc, 1));
+            desc.remoteEndpoint = peers[i % stride].remoteEndpoint;
+            desc.notifyNum = 3;
+            desc.memHandles = &jetty_mem_handles[i];
+            desc.memHandleNum = 1;
+            desc.role = rank_idx < peer ? HCOMM_SOCKET_ROLE_SERVER : HCOMM_SOCKET_ROLE_CLIENT;
+            desc.port = rank_idx < peer ? local[aiv * num_ranks + peer] :
+                ports[peer * local.size() + aiv * num_ranks + rank_idx];
+            desc.channelName = channel_names[i].c_str();
+            HCOMM_CHECK(HcommChannelCreateWithConfig(jetty_endpoints[i], CommEngine::COMM_ENGINE_AIV,
+                &desc, 1, config, &channel_handles[i]));
+        }
+        HCOMM_CHECK(HcommChannelConfigDestroy(config));
+        wait_for_channels(timeout);
+        // Prefix contains peer metadata; subsequent rows contain AIV-owned queues.
+        std::vector<ChannelHandle> table(channel_handles.begin(), channel_handles.begin() + stride);
+        table.insert(table.end(), channel_handles.begin(), channel_handles.end());
+        upload_channel_table(table, stride);
+        fprintf(stderr, "DeepEP multi-endpoint: rank=%d peers=%d AIVs=%d channels=%d\n", rank_idx, stride, num_jetties, count);
     }
 
     std::vector<uint16_t> gather_listen_ports(const uint16_t& listen_port, const int& num_cpu_timeout_secs) const {

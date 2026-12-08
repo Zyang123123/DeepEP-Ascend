@@ -35,7 +35,7 @@ public:
             const int64_t& num_workspace_bytes, const int64_t& num_gpu_buffer_bytes,
             const int64_t& num_rdma_storage_bytes, const bool& use_huge1g_page,
             const int& num_cpu_timeout_secs, const int& num_gpu_timeout_secs,
-            const std::shared_ptr<Context>& main_context = nullptr):
+            const std::shared_ptr<Context>& main_context = nullptr, const bool use_jetties = true):
         rank_idx(rank_idx), num_ranks(num_ranks),
         num_cpu_timeout_secs(num_cpu_timeout_secs),
         num_gpu_timeout_cycles(static_cast<int64_t>(num_gpu_timeout_secs) * kNumSystemCyclesPerSecond),
@@ -53,7 +53,7 @@ public:
             EP_HOST_ASSERT(main_context->num_rdma_storage_bytes == num_rdma_storage_bytes);
         }
         hccl_context = std::make_shared<HCCLContext>(
-            hccl_group_name, rank_idx, num_ranks, num_bytes, runtime->get_num_vec_cores(),
+            hccl_group_name, rank_idx, num_ranks, num_bytes, use_jetties ? runtime->get_num_vec_cores() : 0,
             num_cpu_timeout_secs, use_huge1g_page,
             main_context == nullptr ? nullptr : main_context->symmetric_memory);
         symmetric_memory = hccl_context->memory;

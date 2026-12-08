@@ -27,12 +27,12 @@ __global__ __vector__ void urma_all_gather_impl(__gm__ void* workspace, __gm__ v
     comm::scalar::barrier<kNumRanks, kNumTimeoutCycles, false, false, true>(signals.common_signals, block_idx);
 
     // Keep this block's SQ head across all of its peers; idle blocks need no Jetty.
-    handle::HcommJetty hcomm(reinterpret_cast<__ubuf__ handle::HcommJettyInfo*>(jetty_info), ub_sqe,
-                            block_idx + 1 < kNumRanks ? jetty_ptrs : nullptr, block_idx);
     for (int rank_offset = block_idx + 1; rank_offset < kNumRanks; rank_offset += num_blocks) {
         const auto dst_rank_idx = (rank_idx + rank_offset) % kNumRanks;
         const auto dst_jetty_idx = dst_rank_idx < rank_idx ? dst_rank_idx : dst_rank_idx - 1;
-        const handle::HcommPeer peer(reinterpret_cast<__ubuf__ handle::HcommPeerInfo*>(peer_info), jetty_ptrs, dst_jetty_idx);
+        handle::HcommJetty hcomm(reinterpret_cast<__ubuf__ handle::HcommJettyInfo*>(jetty_info), ub_sqe,
+            jetty_ptrs, handle::queue_index(jetty_ptrs, block_idx, dst_jetty_idx));
+        const handle::HcommPeer peer(reinterpret_cast<__ubuf__ handle::HcommPeerInfo*>(peer_info), jetty_ptrs, dst_jetty_idx, block_idx);
 
         for (int bucket_idx = 0; bucket_idx < num_buckets; ++ bucket_idx) {
             const auto& bucket = buckets[bucket_idx];

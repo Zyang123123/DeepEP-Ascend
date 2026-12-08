@@ -31,6 +31,16 @@ static constexpr uint64_t kWriteSQEHeaderTemplate = 0x0000030030010000ULL;
 // The final payload WRITE uses odr=5, fence=1 and cqe=1 to cover prior SQEs.
 static constexpr uint64_t kWriteSQEFinalFlags = (1ULL << 18) | (1ULL << 19) | (1ULL << 21);
 
+// Header preceding the table selects shared or per-peer AIV queues.
+__aicore__ __forceinline__ int queue_index(__gm__ void* table, int aiv, int peer = 0) {
+    const auto stride = AscendC::ReadGmByPassDCache(static_cast<__gm__ uint64_t*>(table) - 1);
+    return stride ? stride + aiv * stride + peer : aiv;
+}
+__simt_callee__ __forceinline__ int simt_queue_index(__gm__ const uint64_t* table, int aiv, int peer = 0) {
+    const auto stride = table[-1];
+    return stride ? stride + aiv * stride + peer : aiv;
+}
+
 struct alignas(8) HcommPeerInfo {
     // SQE bytes 8-15
     // [23:0] tp_id, [31:24] num_sges, [51:32] rmt_token_id
@@ -47,8 +57,9 @@ struct alignas(8) HcommPeerInfo {
 
     // One SIMT thread loads one peer; callers choose the peer-to-thread mapping.
     static __simt_callee__ __forceinline__ void load_peer_info(
-            __ubuf__ HcommPeerInfo* peer_info, __gm__ const uint64_t* jetty_ptrs, const int jetty_idx) {
-        const auto jetty_value = jetty_ptrs[jetty_idx];
+            __ubuf__ HcommPeerInfo* peer_info, __gm__ const uint64_t* jetty_ptrs, const int jetty_idx, const int aiv = 0) {
+        const auto idx = jetty_ptrs[-1] ? simt_queue_index(jetty_ptrs, aiv, jetty_idx) : jetty_idx;
+        const auto jetty_value = jetty_ptrs[idx];
         if (jetty_value == 0)
             __asc_simt_vf::__trap();
         const auto channel = reinterpret_cast<__gm__ const AscendC::ChannelEntity*>(jetty_value);
@@ -135,11 +146,11 @@ struct HcommPeer {
 
     __aicore__ __forceinline__ HcommPeer(
             __ubuf__ HcommPeerInfo* peer_info,
-            __gm__ void* jetty_ptrs, const int jetty_idx):
+            __gm__ void* jetty_ptrs, const int jetty_idx, const int aiv = 0):
         peer_info(peer_info) {
         // Load the remote registered buffer
         const auto jetty_table = static_cast<__gm__ uint64_t*>(jetty_ptrs);
-        const auto jetty_value = AscendC::ReadGmByPassDCache(jetty_table + jetty_idx);
+        const auto jetty_value = AscendC::ReadGmByPassDCache(jetty_table + (AscendC::ReadGmByPassDCache(jetty_table - 1) ? queue_index(jetty_ptrs, aiv, jetty_idx) : jetty_idx));
         EP_DEVICE_ASSERT(jetty_value != 0);
         const auto jetty = reinterpret_cast<__gm__ AscendC::ChannelEntity*>(jetty_value);
         EP_DEVICE_ASSERT(jetty->remoteBufferNum == 1);
